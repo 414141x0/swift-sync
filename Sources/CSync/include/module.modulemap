@@ -1,0 +1,4 @@
+module CSync {
+    header "csync.h"
+    export *
+}

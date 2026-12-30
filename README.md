@@ -1,53 +1,64 @@
 # swift-sync
 
-Pure Embedded Swift, Apple-Silicon-native synchronization library designed as a zero-dependency superset of Swift's `Synchronization` module.
-
-## Highlights
-
-- **Apple Silicon ISA Native (`apple-m1` / `apple-a15`+)**:
-  - Single-instruction ARMv8.1 LSE atomics (`ldaddal`, `swpal`, `casal`, `ldsetal`, `ldclral`, `caspal`)
-  - ARMv8.3 RCpc acquire loads (`ldapr`)
-  - ARMv8.4 LSE2 128-bit single-copy atomic `WordPair` (`ldp`/`stp`)
-  - ARMv8.5 speculation barrier (`sb`) and 1-cycle ARM64 `cntvct_el0` hardware backoff jitter
-- **8× Smaller Inline Embedded `Mutex`**:
-  - 8-byte depth-gated adaptive `os_unfair_lock` header (vs 64-byte Embedded stdlib PAL mutex), inline `os_unfair_lock_trylock` fast path, adaptive spin for light 2–4 thread contention, automatic kernel parking with full **XNU Priority Inheritance** under heavy 8+ thread contention, and zero `deinit` overhead.
-- **Primitives Missing from Swift Stdlib**:
-  - **`SeqLock<Value>`**: Lock-free, zero-write multi-core reads (>100× faster than `Mutex` under 8-core read concurrency) with memory-model-sound relaxed-atomic word transfer.
-  - **`FastMutex<Value>`**: 8-byte pure user-space 3-state futex (`os_sync_wait_on_address`) with depth-gated spinning and hardware jitter for homogeneous same-QoS worker queues (up to 3× faster at 2–4 threads).
-  - **`RWLock<Value>`**: 12-byte writer-preferred futex read-write lock (16× smaller than `pthread_rwlock_t`).
-  - **`OnceCell<Value>`**: Lock-free 1-instruction `ldapr` lazy initialization for *any* `~Copyable` type (not just heap classes).
-  - **`CacheAligned<Value>`**: 128-byte Apple Silicon L1/L2 cache-line isolation preventing false sharing.
-  - **`Atomic<UInt32/UInt64>.wait` / `wakeOne` / `wakeAll`**: Direct kernel `os_sync_wait_on_address` futex operations.
-  - **`Disconnected<Value>`**: SE-0414 disconnected-region ownership carrier.
-- **Hardened Minimal C Layer (`CSync`, <120 LOC)**:
-  - Compiled with `-fbounds-safety`, `-Wlifetime-safety`, `-Wfunction-effects`, `-ftrivial-auto-var-init=zero`, `-Wall -Wextra -Werror`, and zero heap allocation.
-- **Zero Flag Leakage to Consumers**:
-  - Downstream Swift & Embedded Swift targets only `import Sync` with plain `-strict-memory-safety` — no `BuiltinModule`, `RawLayout`, or `StaticExclusiveOnly` flags required.
-
-## Usage
+What threads share, for Apple's processors: locks, atomics, and what the standard library's `Synchronization` doesn't have. Works in Embedded Swift; no dependencies.
 
 ```swift
 import Sync
 
-// 1. Default shared mutable state (depth-gated adaptive + XNU Priority Inheritance)
-let cache = Mutex<[String: Int]>([:])
-cache.withLock { $0["key"] = 42 }
-
-// 2. Read-mostly BitwiseCopyable state (>100x faster multi-core reads)
+// Read by many, changed now and then: readers write nothing, so they don't slow each other down.
 struct Timing: BitwiseCopyable, Sendable { var start: Double; var rate: Double }
 let clock = SeqLock(Timing(start: 0, rate: 1))
-let snapshot = clock.read()
+clock.write(Timing(start: 2, rate: 1))
+let now = clock.read()
 
-// 3. 128-byte cache-line isolated atomics + kernel wait/wake
-let signal = CacheAligned(Atomic<UInt32>(0))
-signal.value.store(1, ordering: .releasing)
-signal.value.wakeAll()
+// Made once, by whoever needs it first, and stored in place.
+let table = OnceCell<[UInt32]>()
+let row = table.getOrInitialize { makeTable() }[7]
+
+// Threads that wait for a number to change, without a lock.
+let ready = CacheAligned(Atomic<UInt32>(0))
+ready.value.wait(whileEqualTo: 0)                 // here
+ready.value.store(1, ordering: .releasing)        // and there
+ready.value.wakeAll()
 ```
 
-## Verify & Benchmark
+## Which one?
 
-```zsh
-swift test
-swift run -c release SyncBench
-zsh Tools/audit.sh
+| | For | Costs |
+|---|---|---|
+| `SeqLock` | Small plain values that many read and few write | Reads may have to be done again while somebody writes |
+| `OnceCell` | Something that is made at most once | If what makes it asks for it, that waits for ever |
+| `Mutex` | Everything else. Whoever waits lends its priority to the thread that has the lock | |
+| `FastMutex` | A few threads of the same priority that hold the lock for a moment | Nobody lends anybody priority. Never share one between the main thread and work in the background |
+| `RWLock` | Reads that take long, a microsecond and more | Each read changes a number that all share, so for short ones `Mutex` is faster |
+| `CacheAligned` | A counter or lock that threads change next to one that others read | 256 bytes |
+| `Atomic` | Single numbers, pairs of words, and `wait(whileEqualTo:)`, `wakeOne()`, `wakeAll()` on 32 and 64 bits | |
+
+`Atomic` and `Mutex` are meant to be used like those of `Synchronization`, and are about as fast. What they have in addition is that a `Mutex` in Embedded Swift takes 8 bytes instead of 64, and that threads can wait for an `Atomic`.
+
+## How fast?
+
+On an M4 Pro, with `swift run -c release SyncBench`:
+
+| | `Synchronization.Mutex` | Here |
+|---|--:|--:|
+| 8 threads read 32 bytes 500,000 times each | 21–25 ms | `SeqLock` 0.5 ms, `Mutex` 25–27 ms, `RWLock` 60–190 ms |
+| 8 threads read something that was made once | 22 ms | `OnceCell` 0.3 ms |
+| 1 thread changes a number 400,000 times | 12 ms | `Mutex` 12 ms, `FastMutex` 12 ms |
+| 2 threads | 26–30 ms | `Mutex` 21–23 ms, `FastMutex` 13 ms |
+| 4 threads | 24 ms | `Mutex` 23 ms, `FastMutex` 17–19 ms |
+| 8 threads | 22 ms | `Mutex` 22 ms, `FastMutex` 22 ms |
+
+## Add it
+
+```swift
+.package(url: "https://github.com/414141x0/swift-sync.git", .upToNextMinor(from: "0.1.0"))
 ```
+
+and `.product(name: "Sync", package: "swift-sync")` to the target. Needs Swift 6.4, and macOS or iOS 27. A file that imports both `Sync` and `Synchronization` has to say which `Atomic` it means.
+
+## Good to know
+
+Storage that stays in one place and is shared by threads is what the standard library itself has to make by hand, so this package says `unsafe` where it does the same, and needs four experimental features of the compiler. Packages that use it need none of that.
+
+`zsh Tools/audit.sh` compiles everything as Embedded Swift for macOS and iOS, the C part with bounds safety and all warnings as errors, and runs a program that needs nothing but `libSystem`.

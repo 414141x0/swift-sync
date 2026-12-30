@@ -57,8 +57,8 @@ internal struct _UninitializedSyncCell<Value: ~Copyable>: ~Copyable {
 
 // MARK: - 128-Byte Apple Silicon Cache-Line Isolation
 
-/// Wraps a value with 128 bytes of leading inline padding to prevent false sharing
-/// on Apple Silicon L1/L2 cache lines (M1–M5 / A14–A19).
+/// Keeps a value on cache lines of its own, so that threads that change what lies beside it don't slow down those that use it.
+/// There are 128 bytes before and after it, which is how long a line of Apple's processors is.
 ///
 /// Place hot atomics, locks, or per-worker state inside `CacheAligned` so independent
 /// cores never invalidate each other's cache lines:
@@ -70,13 +70,13 @@ internal struct _UninitializedSyncCell<Value: ~Copyable>: ~Copyable {
 /// ```
 @frozen
 public struct CacheAligned<Value: ~Copyable>: ~Copyable {
-    // 128 bytes of inline leading padding guarantees `value` sits on a distinct
-    // Apple Silicon 128-byte cache line from any preceding field or adjacent element.
     @usableFromInline
-    internal let _pad = InlineArray<16, UInt64>(repeating: 0)
+    internal let _before = InlineArray<16, UInt64>(repeating: 0)
 
     /// The cache-line-isolated value.
     public var value: Value
+    @usableFromInline
+    internal let _after = InlineArray<16, UInt64>(repeating: 0)
 
     /// Creates a cache-line-isolated wrapper around `value`.
     @_transparent

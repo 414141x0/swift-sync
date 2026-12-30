@@ -43,7 +43,11 @@ public struct SeqLock<Value: BitwiseCopyable & Sendable>: ~Copyable {
     @_transparent
     public borrowing func read() -> Value {
         let snapshot = _UninitializedSyncCell<Value>()
+        var tries = 0
         while true {
+            // A writer that isn't on a core now, maybe as others are more urgent, would keep us here for long. Waiting for its lock lends it our priority.
+            if _slowPath(tries == 200) { return _readLocked() }
+            tries &+= 1
             let v1 = _seq.load(ordering: .acquiring)
             if _slowPath((v1 & 1) != 0) {
                 HardwareSync.pause()
@@ -56,6 +60,14 @@ public struct SeqLock<Value: BitwiseCopyable & Sendable>: ~Copyable {
                 return unsafe snapshot._address.pointee
             }
         }
+    }
+
+    @usableFromInline
+    @inline(never)
+    internal borrowing func _readLocked() -> Value {
+        if unsafe !_sync_os_unfair_lock_trylock(_writerLock._address) { _lockWriterSlow() }
+        defer { unsafe _sync_os_unfair_lock_unlock(_writerLock._address) }
+        return unsafe _value._address.pointee
     }
 
     /// Atomically publishes `newValue` to all concurrent readers.

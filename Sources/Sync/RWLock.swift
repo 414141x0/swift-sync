@@ -12,7 +12,7 @@
 ///   heap allocation and zero `deinit` syscall cost.
 @frozen
 @_staticExclusiveOnly
-public struct RWLock<Value: ~Copyable>: ~Copyable {
+public struct RWLock<Value: Sendable & ~Copyable>: ~Copyable {
     @usableFromInline internal static var readerMask: UInt32 { 0x3FFF_FFFF }
     @usableFromInline internal static var writerWaitingBit: UInt32 { 0x4000_0000 }
     @usableFromInline internal static var writerLockedBit: UInt32 { 0x8000_0000 }
@@ -24,7 +24,7 @@ public struct RWLock<Value: ~Copyable>: ~Copyable {
 
     /// Creates a read-write lock protecting `initialValue`.
     @_transparent
-    public init(_ initialValue: consuming sending Value) {
+    public init(_ initialValue: consuming Value) {
         self._value = _SyncCell(initialValue)
     }
 
@@ -147,10 +147,10 @@ public struct RWLock<Value: ~Copyable>: ~Copyable {
         return try unsafe body(_value._address.pointee)
     }
 
-    /// Acquires exclusive write access and invokes `body` with `inout sending` access to the protected value.
+    /// Acquires exclusive write access and invokes `body` with `inout` access to the protected value.
     @_transparent
     public borrowing func withWriteLock<Result: ~Copyable, E: Error>(
-        _ body: (inout sending Value) throws(E) -> sending Result
+        _ body: (inout Value) throws(E) -> sending Result
     ) throws(E) -> sending Result {
         let (won, _) = _state.compareExchange(
             expected: 0,
@@ -168,7 +168,7 @@ public struct RWLock<Value: ~Copyable>: ~Copyable {
     /// Attempts to acquire exclusive write access without blocking. Returns `nil` if held by any reader or writer.
     @_transparent
     public borrowing func tryWithWriteLock<Result: ~Copyable, E: Error>(
-        _ body: (inout sending Value) throws(E) -> sending Result
+        _ body: (inout Value) throws(E) -> sending Result
     ) throws(E) -> sending Result? {
         guard _state.compareExchange(
             expected: 0,
@@ -183,4 +183,5 @@ public struct RWLock<Value: ~Copyable>: ~Copyable {
     }
 }
 
+// Unlike a mutex, it lets several threads read the value at once, so the value itself must be one that they may share.
 extension RWLock: @unchecked Sendable where Value: ~Copyable {}

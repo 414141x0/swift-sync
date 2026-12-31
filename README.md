@@ -37,6 +37,7 @@ Start with `Mutex`. When threads get in each other's way, ask what they share:
 | `RWLock` | What many threads read and few change | The first change after a read takes about 0.1 µs more |
 | `SeqLock` | The same for small plain values | Reads may have to be done again while somebody writes |
 | `OnceCell` | What is made at most once | If what makes it asks for it, that waits for ever |
+| `Portions` | Memory that several threads change at once, each a part of its own | Give each thread as much as is worth some microseconds |
 | `FastMutex` | Two or three threads of the same priority that hold the lock for a moment | Nobody lends anybody priority. Never share one between the main thread and work in the background |
 | `Atomic` | A single value of up to 128 bits | When many threads change it all the time, it wanders from core to core |
 

@@ -1,14 +1,10 @@
 #!/bin/zsh
-# Pure Embedded Swift audit & verification for swift-sync:
-# 1. Compiles CSync with full Clang hardening: -fbounds-safety -Wlifetime-safety -Wfunction-effects -ftrivial-auto-var-init=zero -Wall -Wextra -Werror
-# 2. Verifies zero Apple framework imports (pure Embedded Swift + CSync + Builtin)
-# 3. Compiles Sync in pure Embedded Swift (-strict-memory-safety -warnings-as-errors) for BOTH macOS (apple-m1) & iOS (arm64-apple-ios27.0, apple-a15)
-# 4. Links & runs a standalone pure Embedded Swift verification binary linked ONLY against libSystem.B.dylib!
+# Compiles everything as Embedded Swift for macOS and iOS, the C part with bounds safety and every warning as an error, looks for imports of the system's
+# frameworks, and runs a program that needs nothing but `libSystem`. `SWIFT_TOOLCHAIN` chooses the compiler.
 set -euo pipefail
 
 root=${0:A:h:h}
-TC_DEFAULT="${SWIFT_TOOLCHAIN:-$HOME/Library/Developer/Toolchains/swift-DEVELOPMENT-SNAPSHOT-2026-08-21-a.xctoolchain/usr}"
-TC=$([[ -x "$TC_DEFAULT/bin/swiftc" ]] && echo "$TC_DEFAULT" || dirname "$(dirname "$(which swiftc)")")
+TC=${SWIFT_TOOLCHAIN:-${$(xcrun --find swiftc):h:h}}
 swiftc="$TC/bin/swiftc"
 clang="$TC/bin/clang"
 ld="/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/ld"
@@ -102,6 +98,10 @@ struct ClockSnap: BitwiseCopyable, Sendable { var a: UInt64; var b: UInt64 }
         let pair = Atomic(WordPair(first: 3, second: 4))
         let r = pair.compareExchange(expected: WordPair(first: 3, second: 4), desired: WordPair(first: 9, second: 10), ordering: .acquiringAndReleasing)
         precondition(r.exchanged && pair.load(ordering: .acquiring) == WordPair(first: 9, second: 10))
+
+        let counts = PerCore<Int> { 0 }
+        for _ in 0..<100 { counts.withLocal { $0 += 1 } }
+        precondition(counts.sum == 100)
 
         let waitWord = Atomic<UInt32>(0)
         precondition(!waitWord.wait(whileEqualTo: 0, timeoutNanoseconds: 1_000_000))

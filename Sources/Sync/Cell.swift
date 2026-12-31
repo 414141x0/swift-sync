@@ -1,131 +1,67 @@
-// Sync/Cell.swift
-// Low-level inline storage cell, Apple Silicon 128-byte cache-line isolation,
-// and SE-0414 disconnected-region ownership carrier.
+// Memory that stays in one place, on lines of its own, or on its way to another thread.
 
-public import Builtin
+import Builtin
 
-/// Raw inline storage for an address-pinned `~Copyable` value.
-@frozen
-@_rawLayout(like: Value, movesAsLike)
-@usableFromInline
-internal struct _SyncCell<Value: ~Copyable>: ~Copyable {
-    @usableFromInline
-    @_transparent
-    internal var _rawAddress: Builtin.RawPointer {
-        Builtin.addressOfRawLayout(self)
-    }
-
-    @usableFromInline
-    @_transparent
-    internal var _address: UnsafeMutablePointer<Value> {
-        unsafe UnsafeMutablePointer<Value>(_rawAddress)
-    }
-
-    @usableFromInline
-    @_transparent
-    internal init(_ initialValue: consuming Value) {
-        unsafe _address.initialize(to: initialValue)
-    }
-
-    @usableFromInline
-    deinit {
-        unsafe _address.deinitialize(count: 1)
-    }
-}
-
-/// Raw uninitialized inline storage for a `~Copyable` value (used by ``OnceCell``).
-@frozen
-@_rawLayout(like: Value, movesAsLike)
-@usableFromInline
-internal struct _UninitializedSyncCell<Value: ~Copyable>: ~Copyable {
-    @usableFromInline
-    @_transparent
-    internal var _rawAddress: Builtin.RawPointer {
-        Builtin.addressOfRawLayout(self)
-    }
-
-    @usableFromInline
-    @_transparent
-    internal var _address: UnsafeMutablePointer<Value> {
-        unsafe UnsafeMutablePointer<Value>(_rawAddress)
-    }
-
-    @usableFromInline
-    @_transparent
-    internal init() {}
-}
-
-// MARK: - 128-Byte Apple Silicon Cache-Line Isolation
-
-/// Keeps a value on cache lines of its own, so that threads that change what lies beside it don't slow down those that use it.
-/// There are 128 bytes before and after it, which is how long a line of Apple's processors is.
+/// Memory in place that can be changed although it is a constant. Whoever uses it sees to it that only one does.
 ///
-/// Place hot atomics, locks, or per-worker state inside `CacheAligned` so independent
-/// cores never invalidate each other's cache lines:
+/// Take `address` first and then change what is there. With both in one expression the thread sanitizer thinks that all around the cell changes as well.
+@frozen @_rawLayout(like: Value, movesAsLike) @usableFromInline
+struct Cell<Value: ~Copyable>: ~Copyable {
+    @_transparent @usableFromInline var address: UnsafeMutablePointer<Value> {
+        unsafe UnsafeMutablePointer(Builtin.addressOfRawLayout(self))
+    }
+    @_transparent @usableFromInline init(_ value: consuming Value) { unsafe address.initialize(to: value) }
+    @inlinable deinit { unsafe address.deinitialize(count: 1) }
+}
+
+/// The same with nothing in it yet. Whoever fills it also has to empty it.
+///
+/// It doesn't say `movesAsLike`: with that, the compiler takes for granted that there always is a value.
+@frozen @_rawLayout(like: Value) @usableFromInline
+struct EmptyCell<Value: ~Copyable>: ~Copyable {
+    @_transparent @usableFromInline var address: UnsafeMutablePointer<Value> {
+        unsafe UnsafeMutablePointer(Builtin.addressOfRawLayout(self))
+    }
+    @_transparent @usableFromInline init() {}
+}
+
+/// Keeps a value on lines of memory of its own, so that threads that change what lies beside it don't slow down those that use it.
 ///
 /// ```swift
-/// let counters = InlineArray<64, CacheAligned<Atomic<Int>>> { _ in
-///     CacheAligned(Atomic(0))
-/// }
+/// let done = CacheAligned(Atomic(0)), waiting = CacheAligned(Atomic(0))
 /// ```
-@frozen
-public struct CacheAligned<Value: ~Copyable>: ~Copyable {
-    @usableFromInline
-    internal let _before = InlineArray<16, UInt64>(repeating: 0)
-
-    /// The cache-line-isolated value.
+///
+/// There are 128 bytes before and after the value, which is how long a line of Apple's processors is.
+@frozen public struct CacheAligned<Value: ~Copyable>: ~Copyable {
+    @usableFromInline let before = InlineArray<16, UInt64>(repeating: 0)
     public var value: Value
-    @usableFromInline
-    internal let _after = InlineArray<16, UInt64>(repeating: 0)
+    @usableFromInline let after = InlineArray<16, UInt64>(repeating: 0)
 
-    /// Creates a cache-line-isolated wrapper around `value`.
-    @_transparent
-    public init(_ value: consuming Value) {
-        self.value = value
-    }
+    @_transparent public init(_ value: consuming Value) { self.value = value }
 }
 
 extension CacheAligned: Sendable where Value: Sendable & ~Copyable {}
 
-// MARK: - SE-0414 Disconnected Isolation Region Carrier
+/// A value that nobody else knows, on its way to another thread. That is what lets one that isn't `Sendable` go there.
+@frozen @safe public struct Disconnected<Value: ~Copyable>: ~Copyable, Sendable {
+    @usableFromInline nonisolated(unsafe) var value: Value
 
-/// Holds a `~Copyable` value known to live in a disconnected isolation region,
-/// allowing non-`Sendable` values to be stored in generic containers and transferred
-/// safely across concurrency boundaries.
-@frozen
-@safe
-public struct Disconnected<Value: ~Copyable>: ~Copyable, Sendable {
-    @usableFromInline
-    internal nonisolated(unsafe) var _value: Value
+    @_transparent public init(_ value: consuming sending Value) { unsafe self.value = value }
 
-    /// Wraps a freshly disconnected value.
-    @_transparent
-    public init(_ value: consuming sending Value) {
-        unsafe self._value = value
-    }
+    @_transparent public consuming func consume() -> sending Value { unsafe value }
 
-    /// Consumes the carrier and returns the wrapped value in a disconnected region.
-    @_transparent
-    public consuming func consume() -> sending Value {
-        let value = unsafe consume _value
-        return value
-    }
-
-    /// Exchanges the held value with `newValue` and returns the previous value.
-    @_transparent
-    @discardableResult
-    public mutating func exchange(newValue: consuming sending Value) -> sending Value {
-        let old = unsafe consume _value
+    /// Puts `newValue` in its place and returns what was there.
+    @discardableResult @_transparent public mutating func exchange(newValue: consuming sending Value) -> sending Value {
+        let old = unsafe consume value
         self = Disconnected(newValue)
         return old
     }
 
-    /// Borrows the wrapped value in place while preserving its disconnected-region invariant.
-    @_transparent
-    public mutating func withValue<Return: ~Copyable, Failure: Error>(
-        _ body: (inout sending Value) throws(Failure) -> sending Return
-    ) throws(Failure) -> sending Return {
-        var value = unsafe consume _value
+    /// Uses the value where it is.
+    @_transparent public mutating func withValue<Result: ~Copyable, Failure: Error>(
+        body: (inout sending Value) throws(Failure) -> sending Result
+    ) throws(Failure) -> sending Result {
+        var value = unsafe consume value
         do throws(Failure) {
             let result = try body(&value)
             self = Disconnected(value)

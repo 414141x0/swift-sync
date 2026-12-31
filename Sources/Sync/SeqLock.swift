@@ -1,157 +1,88 @@
-// Sync/SeqLock.swift
-// Lock-free multi-core reader sequence lock (>100x faster than Mutex for read-mostly values).
-//
-// Readers NEVER write to memory (zero cache-line invalidation across all cores), transferring
-// `BitwiseCopyable` payloads via relaxed atomic word loads so concurrent reads & writes are
-// 100% free of C11/Swift data-race UB while compiling to plain 1-cycle ARM64 `ldr`/`str`.
+// Small values that are read without writing anything.
 
-public import Builtin
-import CSync
-
-/// A sequence lock optimized for read-mostly `BitwiseCopyable` state (clocks, transforms,
-/// display timings, configuration snapshots, telemetry).
+/// A small plain value that many threads read and few change: a clock, a position, settings.
 ///
-/// - **Zero-write multi-core reads**: ``read()`` never executes an atomic read-modify-write and
-///   never dirties the cache line. All cores read concurrently in L1 Shared state (~1–2 ns single-core,
-///   ~0.25 ns effective throughput across 8 reader cores — **>100× faster than ``Mutex``**).
-/// - **Memory-model sound**: Payload bytes are loaded and stored via relaxed hardware atomic word
-///   accesses (`ldr`/`str` on ARM64), avoiding non-atomic data-race UB even if a reader retries
-///   concurrently with a writer.
-/// - **Exclusive writers**: ``write(_:)`` and ``update(_:)`` serialize writers with an inline
-///   depth-gated adaptive `os_unfair_lock`.
-@frozen
-@_staticExclusiveOnly
+/// Readers write nothing, not even that they are there. They look at a number before and after, and if a writer came in between, they read again. So any
+/// number of cores have the value in their own caches at the same time.
+///
+/// ```swift
+/// struct Timing: BitwiseCopyable, Sendable { var start, rate: Double }
+/// let clock = SeqLock(Timing(start: 0, rate: 1))
+/// clock.update { $0.rate = 2 }
+/// let now = clock.read()
+/// ```
+@frozen @_staticExclusiveOnly
 public struct SeqLock<Value: BitwiseCopyable & Sendable>: ~Copyable {
-    @usableFromInline internal let _writerLock = _SyncCell<UInt32>(0)
-    @usableFromInline internal let _writerWaiters = _SyncCell<UInt32>(0)
-    @usableFromInline internal let _seq = Atomic<UInt64>(0)
-    @usableFromInline internal let _value: _SyncCell<Value>
+    @usableFromInline let writer = UnfairLock()
+    // Odd while somebody writes.
+    @usableFromInline let version = Atomic<UInt64>(0)
+    @usableFromInline let cell: Cell<Value>
 
-    /// Creates a sequence lock initialized with `initialValue`.
-    @_transparent
-    public init(_ initialValue: Value) {
-        self._value = _SyncCell(initialValue)
-    }
+    @_transparent public init(_ initialValue: Value) { cell = Cell(initialValue) }
 
-    @usableFromInline
-    @inline(never)
-    internal borrowing func _lockWriterSlow() {
-        unsafe csync_unfair_lock_slow(_writerLock._address, _writerWaiters._address)
-    }
-
-    /// Reads a consistent snapshot of the protected value without writing to memory or taking a lock.
-    @_transparent
-    public borrowing func read() -> Value {
-        let snapshot = _UninitializedSyncCell<Value>()
-        var tries = 0
-        while true {
-            // A writer that isn't on a core now, maybe as others are more urgent, would keep us here for long. Waiting for its lock lends it our priority.
-            if _slowPath(tries == 200) { return _readLocked() }
-            tries &+= 1
-            let v1 = _seq.load(ordering: .acquiring)
-            if _slowPath((v1 & 1) != 0) {
-                HardwareSync.pause()
-                continue
-            }
-            Self._atomicCopy(from: _value._rawAddress, to: snapshot._rawAddress)
+    /// The value as it was at one moment.
+    @_transparent public borrowing func read() -> Value {
+        let copy = EmptyCell<Value>()
+        // A writer that isn't on a core now, maybe as others are more urgent, would keep us here for long. Waiting for its lock lends it our priority.
+        for _ in 0..<200 {
+            let before = version.load(ordering: .acquiring)
+            guard _fastPath(before & 1 == 0) else { HardwareSync.pause(); continue }
+            unsafe Self.copy(from: cell.address, to: copy.address)
             atomicMemoryFence(ordering: .acquiring)
-            let v2 = _seq.load(ordering: .relaxed)
-            if _fastPath(v1 == v2) {
-                return unsafe snapshot._address.pointee
-            }
+            if _fastPath(version.load(ordering: .relaxed) == before) { return unsafe copy.address.pointee }
         }
+        return readLocked()
     }
 
-    @usableFromInline
-    @inline(never)
-    internal borrowing func _readLocked() -> Value {
-        if unsafe !_sync_os_unfair_lock_trylock(_writerLock._address) { _lockWriterSlow() }
-        defer { unsafe _sync_os_unfair_lock_unlock(_writerLock._address) }
-        return unsafe _value._address.pointee
+    @usableFromInline @inline(never) borrowing func readLocked() -> Value {
+        writer.lock()
+        defer { writer.unlock() }
+        return unsafe cell.address.pointee
     }
 
-    /// Atomically publishes `newValue` to all concurrent readers.
-    @_transparent
-    public borrowing func write(_ newValue: Value) {
-        if _slowPath(unsafe !_sync_os_unfair_lock_trylock(_writerLock._address)) {
-            _lockWriterSlow()
-        }
-        let next = _seq.load(ordering: .relaxed) &+ 1
-        _seq.store(next, ordering: .relaxed)
-        atomicMemoryFence(ordering: .releasing)
-        var local = newValue
-        withUnsafePointer(to: &local) { src in
-            Self._atomicCopy(from: src._rawValue, to: _value._rawAddress)
-        }
-        _seq.store(next &+ 1, ordering: .releasing)
-        unsafe _sync_os_unfair_lock_unlock(_writerLock._address)
+    @_transparent public borrowing func write(_ newValue: Value) {
+        writer.lock()
+        defer { writer.unlock() }
+        publish(newValue)
     }
 
-    /// Mutates the protected value in place under the writer lock and publishes the result to readers.
-    @_transparent
-    public borrowing func update<R, E: Error>(_ body: (inout Value) throws(E) -> R) throws(E) -> R {
-        if _slowPath(unsafe !_sync_os_unfair_lock_trylock(_writerLock._address)) {
-            _lockWriterSlow()
-        }
-        defer { unsafe _sync_os_unfair_lock_unlock(_writerLock._address) }
-
-        var local = unsafe _value._address.pointee
-        let result = try body(&local)
-        let next = _seq.load(ordering: .relaxed) &+ 1
-        _seq.store(next, ordering: .relaxed)
-        atomicMemoryFence(ordering: .releasing)
-        withUnsafePointer(to: &local) { src in
-            Self._atomicCopy(from: src._rawValue, to: _value._rawAddress)
-        }
-        _seq.store(next &+ 1, ordering: .releasing)
+    /// Changes the value. Readers see all of it or nothing.
+    @_transparent public borrowing func update<Result, Failure: Error>(_ body: (inout Value) throws(Failure) -> Result) throws(Failure) -> Result {
+        writer.lock()
+        defer { writer.unlock() }
+        var value = unsafe cell.address.pointee
+        let result = try body(&value)
+        publish(value)
         return result
     }
 
-    /// Copies `MemoryLayout<Value>.size` bytes using relaxed hardware atomic loads & stores
-    /// sized to `MemoryLayout<Value>.alignment` (specializes at compile time to straight-line `ldr`/`str`).
-    @usableFromInline
-    @_transparent
-    internal static func _atomicCopy(from src: Builtin.RawPointer, to dst: Builtin.RawPointer) {
-        let size = MemoryLayout<Value>.size
-        let align = MemoryLayout<Value>.alignment
-        var offset = 0
-        if align >= 8 {
-            while offset &+ 8 <= size {
-                let offWord = Builtin.truncOrBitCast_Int64_Word(offset._value)
-                let pSrc = Builtin.gepRaw_Word(src, offWord)
-                let pDst = Builtin.gepRaw_Word(dst, offWord)
-                let word = Builtin.atomicload_monotonic_Int64(pSrc)
-                Builtin.atomicstore_monotonic_Int64(pDst, word)
-                offset &+= 8
-            }
-        }
-        if align >= 4 {
-            while offset &+ 4 <= size {
-                let offWord = Builtin.truncOrBitCast_Int64_Word(offset._value)
-                let pSrc = Builtin.gepRaw_Word(src, offWord)
-                let pDst = Builtin.gepRaw_Word(dst, offWord)
-                let word = Builtin.atomicload_monotonic_Int32(pSrc)
-                Builtin.atomicstore_monotonic_Int32(pDst, word)
-                offset &+= 4
-            }
-        }
-        if align >= 2 {
-            while offset &+ 2 <= size {
-                let offWord = Builtin.truncOrBitCast_Int64_Word(offset._value)
-                let pSrc = Builtin.gepRaw_Word(src, offWord)
-                let pDst = Builtin.gepRaw_Word(dst, offWord)
-                let word = Builtin.atomicload_monotonic_Int16(pSrc)
-                Builtin.atomicstore_monotonic_Int16(pDst, word)
-                offset &+= 2
-            }
-        }
-        while offset < size {
-            let offWord = Builtin.truncOrBitCast_Int64_Word(offset._value)
-            let pSrc = Builtin.gepRaw_Word(src, offWord)
-            let pDst = Builtin.gepRaw_Word(dst, offWord)
-            let byte = Builtin.atomicload_monotonic_Int8(pSrc)
-            Builtin.atomicstore_monotonic_Int8(pDst, byte)
-            offset &+= 1
+    @_transparent @usableFromInline borrowing func publish(_ value: Value) {
+        let before = version.load(ordering: .relaxed)
+        version.store(before &+ 1, ordering: .relaxed)
+        atomicMemoryFence(ordering: .releasing)
+        let copy = EmptyCell<Value>()
+        unsafe copy.address.initialize(to: value)
+        unsafe Self.copy(from: copy.address, to: cell.address)
+        version.store(before &+ 2, ordering: .releasing)
+    }
+
+    /// Copies in atomic steps, as a reader may look while a writer writes. For one type it is a row of loads and stores.
+    @_transparent @usableFromInline static func copy(from source: UnsafeMutablePointer<Value>, to target: UnsafeMutablePointer<Value>) {
+        var done = 0
+        if MemoryLayout<Value>.alignment >= 8 { unsafe copy(from: source, to: target, as: UInt64.self, &done) }
+        if MemoryLayout<Value>.alignment >= 4 { unsafe copy(from: source, to: target, as: UInt32.self, &done) }
+        if MemoryLayout<Value>.alignment >= 2 { unsafe copy(from: source, to: target, as: UInt16.self, &done) }
+        unsafe copy(from: source, to: target, as: UInt8.self, &done)
+    }
+
+    @_transparent @usableFromInline static func copy<Part: AtomicStorage>(
+        from source: UnsafeMutablePointer<Value>, to target: UnsafeMutablePointer<Value>, as part: Part.Type, _ done: inout Int
+    ) {
+        while done &+ MemoryLayout<Part>.size <= MemoryLayout<Value>.size {
+            let from = unsafe UnsafeRawPointer(source).advanced(by: done).assumingMemoryBound(to: Part.self)
+            let to = unsafe UnsafeMutableRawPointer(target).advanced(by: done).assumingMemoryBound(to: Part.self)
+            unsafe Part.store(to, Part.load(from, .relaxed), .relaxed)
+            done &+= MemoryLayout<Part>.size
         }
     }
 }

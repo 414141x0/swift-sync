@@ -1,112 +1,72 @@
-// Sync/OnceCell.swift
-// Lock-free 1-instruction `ldapr` write-once lazy cell for ANY `Value: ~Copyable` (structs,
-// InlineArrays, lookup tables, crypto contexts, classes) — zero heap box, zero lock on read.
+// Something that is made once.
 
-/// A thread-safe, write-once inline cell that initializes any `~Copyable` value lazily at most once.
+/// A place for a value that is made by whoever needs it first, and then only read.
 ///
-/// Unlike ``AtomicLazyReference`` (which only supports heap-allocated classes), `OnceCell` stores
-/// `Value` inline with zero heap allocation. Once initialized, reads take a single ARMv8.3 `ldapr`
-/// load with zero locking and zero cache-line writes.
+/// It is stored in place, whatever it is, and reading it is one load.
 ///
-/// If an initializer throws, the cell resets to uninitialized and wakes waiting threads so another
-/// caller can retry.
-@frozen
-@_staticExclusiveOnly
+/// ```swift
+/// let table = OnceCell<[UInt32]>()
+/// let row = table.getOrInitialize { makeTable() }[7]
+/// ```
+///
+/// If making it fails, the place stays empty and the next one tries. If what makes it asks for it, that waits for ever.
+@frozen @_staticExclusiveOnly
 public struct OnceCell<Value: ~Copyable>: ~Copyable {
-    @usableFromInline internal static var empty: UInt32 { 0 }
-    @usableFromInline internal static var initializing: UInt32 { 1 }
-    @usableFromInline internal static var ready: UInt32 { 2 }
+    // 0: empty, 1: somebody makes it, 2: it is there.
+    @usableFromInline let state = Atomic<UInt32>(0)
+    @usableFromInline let cell = EmptyCell<Value>()
 
-    @usableFromInline internal let _state = Atomic<UInt32>(0)
-    @usableFromInline internal let _storage = _UninitializedSyncCell<Value>()
+    @_transparent public init() {}
 
-    /// Creates an empty, uninitialized cell.
-    @_transparent
-    public init() {}
+    @inlinable deinit { if isInitialized { unsafe cell.address.deinitialize(count: 1) } }
 
-    deinit {
-        if _state.load(ordering: .acquiring) == Self.ready {
-            unsafe _storage._address.deinitialize(count: 1)
-        }
+    @_transparent public var isInitialized: Bool { state.load(ordering: .acquiring) == 2 }
+
+    /// Runs `body` with the value, or returns `nil` if there is none yet.
+    @_transparent public borrowing func withValueIfInitialized<Result: ~Copyable, Failure: Error>(
+        _ body: (borrowing Value) throws(Failure) -> sending Result
+    ) throws(Failure) -> sending Result? {
+        guard isInitialized else { return nil }
+        return try unsafe body(cell.address.pointee)
     }
 
-    /// Whether the cell currently holds an initialized value.
-    @_transparent
-    public var isInitialized: Bool {
-        _state.load(ordering: .acquiring) == Self.ready
+    /// Runs `body` with the value, which `make` makes if there is none yet.
+    @_transparent public borrowing func withValue<Result: ~Copyable, Failure: Error>(
+        initializingWith make: () throws(Failure) -> sending Value, _ body: (borrowing Value) throws(Failure) -> sending Result
+    ) throws(Failure) -> sending Result {
+        try ensureInitialized(make)
+        return try unsafe body(cell.address.pointee)
     }
 
-    /// Borrows the stored value if already initialized, or returns `nil` without blocking.
-    @_transparent
-    public borrowing func withValueIfInitialized<Result: ~Copyable, E: Error>(
-        _ body: (borrowing Value) throws(E) -> sending Result
-    ) throws(E) -> sending Result? {
-        guard _state.load(ordering: .acquiring) == Self.ready else { return nil }
-        return try unsafe body(_storage._address.pointee)
+    /// Makes the value if there is none yet.
+    @_transparent public borrowing func ensureInitialized<Failure: Error>(_ make: () throws(Failure) -> sending Value) throws(Failure) {
+        if _slowPath(!isInitialized) { try initialize(make) }
     }
 
-    /// Borrows the stored value, initializing it once with `make` if empty.
-    ///
-    /// Concurrent callers block via `os_sync_wait_on_address` until initialization completes.
-    /// If `make` throws, the cell remains empty and wakes any waiting callers.
-    @_transparent
-    public borrowing func withValue<Result: ~Copyable, InitError: Error, BodyError: Error>(
-        initializingWith make: () throws(InitError) -> sending Value,
-        _ body: (borrowing Value) throws(BodyError) -> sending Result
-    ) throws -> sending Result {
-        if _slowPath(_state.load(ordering: .acquiring) != Self.ready) {
-            try _initializeSlow(make)
-        }
-        return try unsafe body(_storage._address.pointee)
-    }
-
-    /// Initializes the cell with `make` if not already initialized, without reading it back.
-    public borrowing func ensureInitialized<E: Error>(_ make: () throws(E) -> sending Value) throws(E) {
-        if _fastPath(_state.load(ordering: .acquiring) == Self.ready) { return }
-        try _initializeSlow(make)
-    }
-
-    @usableFromInline
-    @inline(never)
-    internal borrowing func _initializeSlow<E: Error>(_ make: () throws(E) -> sending Value) throws(E) {
+    @inlinable @inline(never) borrowing func initialize<Failure: Error>(_ make: () throws(Failure) -> sending Value) throws(Failure) {
         while true {
-            let st = _state.load(ordering: .acquiring)
-            if st == Self.ready { return }
-            if st == Self.empty {
-                if _state.compareExchange(
-                    expected: Self.empty,
-                    desired: Self.initializing,
-                    successOrdering: .acquiring,
-                    failureOrdering: .relaxed
-                ).exchanged {
-                    do throws(E) {
-                        let value = try make()
-                        unsafe _storage._address.initialize(to: value)
-                        _state.store(Self.ready, ordering: .releasing)
-                        _state.wakeAll()
-                        return
-                    } catch {
-                        _state.store(Self.empty, ordering: .releasing)
-                        _state.wakeAll()
-                        throw error
-                    }
-                }
-                continue
+            let outcome = state.compareExchange(expected: 0, desired: 1, ordering: .acquiring)
+            if outcome.original == 2 { return }
+            guard outcome.exchanged else { state.wait(whileEqualTo: 1); continue }
+            do throws(Failure) {
+                unsafe cell.address.initialize(to: try make())
+                state.store(2, ordering: .releasing)
+                return state.wakeAll()
+            } catch {
+                state.store(0, ordering: .releasing)
+                state.wakeAll()
+                throw error
             }
-            _ = _state.wait(whileEqualTo: Self.initializing)
         }
     }
 }
 
 extension OnceCell: @unchecked Sendable where Value: Sendable & ~Copyable {}
 
-extension OnceCell where Value: Copyable & Sendable {
-    /// Returns the stored value, initializing it once with `make` if empty.
-    @_transparent
-    public borrowing func getOrInitialize<E: Error>(_ make: () throws(E) -> Value) throws(E) -> Value {
-        if _slowPath(_state.load(ordering: .acquiring) != Self.ready) {
-            try _initializeSlow { () throws(E) -> sending Value in try make() }
-        }
-        return unsafe _storage._address.pointee
+extension OnceCell where Value: Sendable {
+    /// The value, which `make` makes if there is none yet.
+    @_transparent public borrowing func getOrInitialize<Failure: Error>(_ make: () throws(Failure) -> Value) throws(Failure) -> Value {
+        try ensureInitialized { () throws(Failure) -> sending Value in try make() }
+        return unsafe cell.address.pointee
     }
 }

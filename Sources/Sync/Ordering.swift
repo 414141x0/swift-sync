@@ -96,4 +96,7 @@ public enum HardwareSync {
 
     /// A number that differs from one moment, and so from one thread, to the next.
     @_transparent public static func cycleJitter() -> UInt64 { csync_ticks() }
+
+    /// Nanoseconds since the machine was started, without the time that it slept. Embedded Swift has no clock of its own.
+    public static var now: UInt64 { csync_now() }
 }

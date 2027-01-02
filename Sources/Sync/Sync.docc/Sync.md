@@ -42,5 +42,7 @@ ARMv8.3 `ldapr`, ARMv8.4 LSE2 128-bit atomicity, ARMv8.5 `sb`, and 128-byte L1/L
 ### Cache Isolation, Region Transfer & Hardware Hints
 - ``CacheAligned``
 - ``Portions``
+- ``SharedMemory``
+- ``SharedBytes``
 - ``Disconnected``
 - ``HardwareSync``

@@ -161,6 +161,16 @@ int32_t csync_wait64(uint64_t *__single address, uint64_t expected, uint64_t nan
 void csync_wake32(uint32_t *__single address, bool all);
 void csync_wake64(uint64_t *__single address, bool all);
 
+// MARK: - Memory
+
+/// Nanoseconds of a clock that never goes back.
+uint64_t csync_now(void);
+
+// Pages of zeros from the system, files as memory, and how both go back. `NULL` if there are none.
+void *__sized_by_or_null(size) _Nullable csync_pages(size_t size);
+void *_Nullable csync_map(const char *__null_terminated path, size_t *__single size);
+void csync_give_back(void *__sized_by(size) start, size_t size);
+
 #pragma clang assume_nonnull end
 
 #ifdef __cplusplus

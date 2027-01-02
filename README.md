@@ -38,6 +38,7 @@ Start with `Mutex`. When threads get in each other's way, ask what they share:
 | `SeqLock` | The same for small plain values | Reads may have to be done again while somebody writes |
 | `OnceCell` | What is made at most once | If what makes it asks for it, that waits for ever |
 | `Portions` | Memory that several threads change at once, each a part of its own | Give each thread as much as is worth some microseconds |
+| `SharedMemory` | Memory that any thread reads and changes anywhere, by address, as shaders do | Only single numbers are safe, and the order is yours to keep |
 | `FastMutex` | Two or three threads of the same priority that hold the lock for a moment | Nobody lends anybody priority. Never share one between the main thread and work in the background |
 | `Atomic` | A single value of up to 128 bits | When many threads change it all the time, it wanders from core to core |
 
@@ -92,7 +93,7 @@ A file that imports both has to say which `Atomic` it means.
 ## Add it
 
 ```swift
-.package(url: "https://github.com/414141x0/swift-sync.git", .upToNextMinor(from: "0.2.0"))
+.package(url: "https://github.com/414141x0/swift-sync.git", .upToNextMinor(from: "0.2.2"))
 ```
 
 and `.product(name: "Sync", package: "swift-sync")` to the target. Needs Swift 6.4, and macOS or iOS 27 on a 64-bit processor.
